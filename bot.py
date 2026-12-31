@@ -14,7 +14,7 @@ logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s
 # ==========================================
 # ⚙️ CONFIG (මෙතනට ඔයාගේ විස්තර දාන්න)
 # ==========================================
-BOT_TOKEN = "9297353546:AAEVnegnsT0PtGBJO4GkXP6GBorvKf12fy4"  # 👈 මෙතනට @BotFather ගෙන් ගත්ත BOT TOKEN එක දාන්න
+BOT_TOKEN = "9297353546:AAEVnegnsT0PtGBJO4GkXP6GBorvKf12fy4"  # 👈 @BotFather ගෙන් ගත්ත BOT TOKEN එක දාන්න
 BOT_USERNAME = "vexgorupmd_bot"    # 👈 @ නැතුව Bot Username එක දාන්න
 BOT_BANNER = "https://pomf2.lain.la/f/mskztoha.jpg"
 
@@ -23,19 +23,89 @@ BASE_URL = "https://supunofc.site/api"
 
 
 # ==========================================
-# 🛠️ HELPER FUNCTIONS (SMART PARSER)
+# 🛠️ SMART API PARSER (JSON කෝඩ් නැතුව ලස්සනට පෙන්නයි)
 # ==========================================
-def safe_json_format(data, max_len=3500):
-    if isinstance(data, (dict, list)):
-        text = json.dumps(data, indent=2, ensure_ascii=False)
-    else:
-        text = str(data)
-    if len(text) > max_len:
-        text = text[:max_len] + "\n... (truncated)"
-    return f"<pre>{html.escape(text)}</pre>"
+def clean_dict_to_text(d, indent=0):
+    """JSON dict එකක් කියවන්න ලේසි සාමාන්‍ය Telegram text එකක් බවට පත් කරයි."""
+    lines = []
+    skip_keys = {"creator", "success", "status", "fallback", "usage", "cost_details", "prompt_tokens_details", "completion_tokens_details", "base64_sample", "supertonic_ai_weights"}
+    prefix = "  " * indent
+    if isinstance(d, dict):
+        for k, v in d.items():
+            if k in skip_keys or v is None or v == "" or v == []:
+                continue
+            label = str(k).replace("_", " ").title()
+            if isinstance(v, (str, int, float, bool)):
+                val_str = str(v)
+                if len(val_str) > 600:
+                    val_str = val_str[:600] + "..."
+                lines.append(f"{prefix}• <b>{html.escape(label)}:</b> {html.escape(val_str)}")
+            elif isinstance(v, dict):
+                sub = clean_dict_to_text(v, indent + 1)
+                if sub:
+                    lines.append(f"{prefix}<b>▸ {html.escape(label)}:</b>\n{sub}")
+            elif isinstance(v, list):
+                if len(v) == 0:
+                    continue
+                if all(isinstance(x, (str, int, float)) for x in v):
+                    joined = ", ".join(str(x) for x in v[:20])
+                    lines.append(f"{prefix}• <b>{html.escape(label)}:</b> {html.escape(joined)}")
+                else:
+                    lines.append(f"{prefix}<b>▸ {html.escape(label)}:</b>")
+                    for idx, item in enumerate(v[:10], 1):
+                        if isinstance(item, dict):
+                            t = item.get("title") or item.get("name") or item.get("headline") or item.get("text") or item.get("word") or ""
+                            u = item.get("url") or item.get("link") or item.get("download_url") or item.get("dl_url") or ""
+                            if t:
+                                line = f"{prefix}  <b>{idx}.</b> {html.escape(str(t)[:120])}"
+                                if u:
+                                    line += f"\n{prefix}     🔗 {html.escape(str(u))}"
+                                lines.append(line)
+                            else:
+                                sub = clean_dict_to_text(item, indent + 1)
+                                if sub:
+                                    lines.append(f"{prefix}  <b>{idx}.</b>\n{sub}")
+    elif isinstance(d, list):
+        for idx, item in enumerate(d[:12], 1):
+            if isinstance(item, dict):
+                t = item.get("title") or item.get("name") or item.get("headline") or item.get("text") or ""
+                u = item.get("url") or item.get("link") or item.get("download_url") or ""
+                if t:
+                    line = f"<b>{idx}.</b> {html.escape(str(t)[:120])}"
+                    if u:
+                        line += f"\n   🔗 {html.escape(str(u))}"
+                    lines.append(line)
+                else:
+                    lines.append(f"<b>{idx}.</b>\n{clean_dict_to_text(item, indent + 1)}")
+            else:
+                lines.append(f"• {html.escape(str(item)[:200])}")
+    return "\n".join(lines)
 
 
-async def call_api_and_reply(update: Update, path: str, params: dict = None, title: str = "Result", method="GET", files=None):
+def find_media_url(obj):
+    if isinstance(obj, str) and obj.startswith("http"):
+        return obj
+    if isinstance(obj, dict):
+        for k in ["url", "download_url", "dl_url", "image_url", "imageUrl", "image", "img", "thumbnail", "thumb", "video", "short_url", "shortUrl", "link", "result", "data"]:
+            if k in obj:
+                found = find_media_url(obj[k])
+                if found:
+                    return found
+    if isinstance(obj, list) and obj:
+        return find_media_url(obj[0])
+    return None
+
+
+async def call_api_and_reply(update: Update, path: str, params: dict = None, title: str = "Result", method="GET", files=None, mode="auto"):
+    """
+    mode:
+      - 'auto' : smart detection
+      - 'text' : AI / Study text replies
+      - 'audio': audio/stream_url
+      - 'image': photo replies
+      - 'media': video/photo/link replies
+      - 'info' : clean key-value card (stalker, finance, economy, news, etc.)
+    """
     msg = await update.message.reply_text("⏳ <i>Processing...</i>", parse_mode="HTML")
     if params is None:
         params = {}
@@ -50,29 +120,29 @@ async def call_api_and_reply(update: Update, path: str, params: dict = None, tit
 
         content_type = resp.headers.get("Content-Type", "")
 
-        # 1. කෙලින්ම Binary Audio / Image / ZIP ආවොත්
+        # Direct Binary Responses
         if "audio/" in content_type:
             bio = io.BytesIO(resp.content)
-            bio.name = "ai_voice.mp3"
-            await update.message.reply_audio(audio=bio, title=title, caption=f"✅ <b>{html.escape(title)}</b>", parse_mode="HTML")
+            bio.name = "audio.mp3"
+            await update.message.reply_audio(audio=bio, title=title, caption=f"🔊 <b>{html.escape(title)}</b>", parse_mode="HTML")
             await msg.delete()
             return
 
         if "image/" in content_type:
             bio = io.BytesIO(resp.content)
-            bio.name = "result.png"
-            await update.message.reply_photo(photo=bio, caption=f"✅ <b>{html.escape(title)}</b>", parse_mode="HTML")
+            bio.name = "image.png"
+            await update.message.reply_photo(photo=bio, caption=f"🖼 <b>{html.escape(title)}</b>", parse_mode="HTML")
             await msg.delete()
             return
 
         if "application/zip" in content_type or "octet-stream" in content_type:
             bio = io.BytesIO(resp.content)
-            bio.name = "download.zip"
-            await update.message.reply_document(document=bio, caption=f"✅ <b>{html.escape(title)}</b>", parse_mode="HTML")
+            bio.name = "file.zip"
+            await update.message.reply_document(document=bio, caption=f"📦 <b>{html.escape(title)}</b>", parse_mode="HTML")
             await msg.delete()
             return
 
-        # 2. JSON Response එක Smart විදියට Extract කිරීම
+        # Parse JSON
         try:
             data = resp.json()
         except ValueError:
@@ -80,94 +150,84 @@ async def call_api_and_reply(update: Update, path: str, params: dict = None, tit
             await msg.edit_text(f"✅ <b>{html.escape(title)}</b>\n\n{html.escape(text)}", parse_mode="HTML")
             return
 
-        if isinstance(data, dict):
-            # --- A. AI Voice (audio.stream_url) ---
+        # 1. Audio Mode (ai-voice / migii stream)
+        if mode == "audio" and isinstance(data, dict):
             audio_obj = data.get("audio") or (data.get("result", {}).get("audio") if isinstance(data.get("result"), dict) else None)
-            if isinstance(audio_obj, dict) and audio_obj.get("stream_url"):
-                stream_url = audio_obj["stream_url"]
+            stream_url = audio_obj.get("stream_url") if isinstance(audio_obj, dict) else find_media_url(data.get("result") or data)
+            if stream_url:
                 try:
                     a_resp = requests.get(stream_url, timeout=30)
                     bio = io.BytesIO(a_resp.content)
-                    bio.name = "ai_voice.mp3"
+                    bio.name = "voice.mp3"
                     await update.message.reply_audio(audio=bio, title=title, caption=f"🔊 <b>{html.escape(title)}</b>", parse_mode="HTML")
                     await msg.delete()
                     return
                 except Exception:
-                    await msg.edit_text(f"🔊 <b>{html.escape(title)}</b>\n\n🔗 <a href='{html.escape(stream_url)}'>Listen Audio</a>", parse_mode="HTML")
+                    await msg.edit_text(f"🔊 <b>{html.escape(title)}</b>\n\n🔗 {html.escape(stream_url)}", parse_mode="HTML")
                     return
 
-            # --- B. AI Chat (result.text / result / response / answer) ---
-            if title in ["Grok AI", "Blackbox AI", "Deep Chat AI"]:
-                ai_text = None
-                res = data.get("result")
-                if isinstance(res, dict):
-                    ai_text = res.get("text") or res.get("response") or res.get("answer") or res.get("message") or res.get("content")
-                elif isinstance(res, str):
-                    ai_text = res
-                if not ai_text:
-                    for key in ["response", "answer", "text", "message", "output", "data"]:
-                        if isinstance(data.get(key), str):
-                            ai_text = data.get(key)
-                            break
-                if ai_text:
-                    await msg.edit_text(f"🤖 <b>{html.escape(title)}</b>\n\n{html.escape(ai_text)[:3900]}", parse_mode="HTML")
+        # 2. Text / AI / Study Mode
+        if mode == "text" and isinstance(data, dict):
+            ai_text = None
+            res = data.get("result")
+            if isinstance(res, dict):
+                for k in ["text", "response", "answer", "letter", "content", "output", "message", "solution"]:
+                    if isinstance(res.get(k), str) and res.get(k).strip():
+                        ai_text = res[k]
+                        break
+            elif isinstance(res, str):
+                ai_text = res
+            if not ai_text:
+                for k in ["text", "response", "answer", "letter", "content", "output", "message", "data"]:
+                    if isinstance(data.get(k), str) and data.get(k).strip():
+                        ai_text = data[k]
+                        break
+            if ai_text:
+                await msg.edit_text(f"🤖 <b>{html.escape(title)}</b>\n\n{html.escape(ai_text)[:3900]}", parse_mode="HTML")
+                return
+
+        # 3. Image Mode (prompt-to-image, logo-gen, yt-thumb, img-process, screenshot, qr)
+        if mode == "image" and isinstance(data, dict):
+            img_url = find_media_url(data.get("result") or data.get("data") or data)
+            if img_url:
+                try:
+                    await update.message.reply_photo(photo=img_url, caption=f"🖼 <b>{html.escape(title)}</b>", parse_mode="HTML")
+                    await msg.delete()
+                    return
+                except Exception:
+                    await msg.edit_text(f"🖼 <b>{html.escape(title)}</b>\n\n🔗 {html.escape(img_url)}", parse_mode="HTML")
                     return
 
-            # --- C. Image / Video / Download URLs ---
-            def find_media_url(obj):
-                if isinstance(obj, str) and obj.startswith("http"):
-                    return obj
-                if isinstance(obj, dict):
-                    for k in ["url", "download_url", "dl_url", "link", "image", "img", "video", "short_url", "shortUrl", "result", "data"]:
-                        if k in obj:
-                            found = find_media_url(obj[k])
-                            if found:
-                                return found
-                if isinstance(obj, list) and obj:
-                    return find_media_url(obj[0])
-                return None
+        # 4. Media / Downloader / Upload Mode
+        if mode == "media" and isinstance(data, dict):
+            media_url = find_media_url(data.get("result") or data.get("data") or data)
+            if media_url:
+                low = media_url.lower()
+                if any(ext in low for ext in [".jpg", ".jpeg", ".png", ".webp"]):
+                    try:
+                        await update.message.reply_photo(photo=media_url, caption=f"✅ <b>{html.escape(title)}</b>\n🔗 {html.escape(media_url)}", parse_mode="HTML")
+                        await msg.delete()
+                        return
+                    except Exception:
+                        pass
+                if ".mp4" in low:
+                    try:
+                        await update.message.reply_video(video=media_url, caption=f"✅ <b>{html.escape(title)}</b>\n🔗 {html.escape(media_url)}", parse_mode="HTML")
+                        await msg.delete()
+                        return
+                    except Exception:
+                        pass
+                await msg.edit_text(f"✅ <b>{html.escape(title)}</b>\n\n🔗 {html.escape(media_url)}", parse_mode="HTML")
+                return
 
-            if any(x in title for x in ["Upload", "Short URL", "Logo", "Screenshot", "QR", "Downloader", "DL"]):
-                media_url = find_media_url(data.get("result") or data.get("data") or data)
-                if media_url:
-                    low = media_url.lower()
-                    if any(ext in low for ext in [".jpg", ".jpeg", ".png", ".webp"]) or "Logo" in title or "Screenshot" in title:
-                        try:
-                            await update.message.reply_photo(photo=media_url, caption=f"✅ <b>{html.escape(title)}</b>\n🔗 {html.escape(media_url)}", parse_mode="HTML")
-                            await msg.delete()
-                            return
-                        except Exception:
-                            pass
-                    if ".mp4" in low or "video" in low:
-                        try:
-                            await update.message.reply_video(video=media_url, caption=f"✅ <b>{html.escape(title)}</b>\n🔗 {html.escape(media_url)}", parse_mode="HTML")
-                            await msg.delete()
-                            return
-                        except Exception:
-                            pass
-                    await msg.edit_text(f"✅ <b>{html.escape(title)}</b>\n\n🔗 {html.escape(media_url)}", parse_mode="HTML")
-                    return
-
-        # --- D. අනිත් සියලුම JSON Responses ලස්සනට format කිරීම ---
-        def format_clean(obj, limit=15):
-            lines = []
-            items = obj.get("result") or obj.get("data") or obj.get("articles") or obj.get("items") or obj
-            if isinstance(items, list):
-                for i, item in enumerate(items[:limit], 1):
-                    if isinstance(item, dict):
-                        t = item.get("title") or item.get("name") or item.get("text") or item.get("headline") or ""
-                        u = item.get("url") or item.get("link") or item.get("download_url") or ""
-                        line = f"<b>{i}.</b> {html.escape(str(t)[:120])}"
-                        if u:
-                            line += f"\n   🔗 {html.escape(str(u))}"
-                        lines.append(line)
-                    else:
-                        lines.append(f"• {html.escape(str(item)[:150])}")
-                return "\n\n".join(lines)
-            return safe_json_format(obj)
-
-        clean_out = format_clean(data)
-        await msg.edit_text(f"✅ <b>{html.escape(title)}</b>\n\n{clean_out[:3900]}", parse_mode="HTML")
+        # 5. Clean Human-Readable Output for Everything Else
+        payload = data.get("result") if isinstance(data, dict) and data.get("result") is not None else (
+            data.get("data") if isinstance(data, dict) and data.get("data") is not None else data
+        )
+        formatted = clean_dict_to_text(payload)
+        if not formatted.strip():
+            formatted = html.escape(str(payload)[:3500])
+        await msg.edit_text(f"✅ <b>{html.escape(title)}</b>\n\n{formatted[:3900]}", parse_mode="HTML")
 
     except Exception as e:
         await msg.edit_text(f"❌ <b>Error:</b> <code>{html.escape(str(e))}</code>", parse_mode="HTML")
@@ -219,31 +279,22 @@ async def welcome_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("🤖 Start Private Intro (Inbox)", url=f"https://t.me/{BOT_USERNAME}?start=intro")],
             [InlineKeyboardButton("➕ Add Me To Your Group", url=f"https://t.me/{BOT_USERNAME}?startgroup=true")]
         ]
-        reply_markup = InlineKeyboardMarkup(keyboard)
-
         try:
             photos = await context.bot.get_user_profile_photos(user_id, limit=1)
             photo_to_send = photos.photos[0][-1].file_id if photos.total_count > 0 else BOT_BANNER
-            await update.message.reply_photo(
-                photo=photo_to_send,
-                caption=caption,
-                parse_mode="HTML",
-                reply_markup=reply_markup
-            )
+            await update.message.reply_photo(photo=photo_to_send, caption=caption, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard))
         except Exception as e:
             logging.error(f"Welcome error: {e}")
-            await update.message.reply_text(caption, parse_mode="HTML", reply_markup=reply_markup)
+            await update.message.reply_text(caption, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard))
 
 
 async def handle_hy(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message and update.message.text:
-        text = update.message.text.strip().lower()
-        if text in ["hy", "hi", "hey"]:
+        if update.message.text.strip().lower() in ["hy", "hi", "hey"]:
             chat_name = html.escape(update.effective_chat.title or "our group")
             user_name = html.escape(update.effective_user.first_name)
             await update.message.reply_text(
-                f"Hey <b>{user_name}</b>! 👋✨\n"
-                f"Welcome to <b>{chat_name}</b>! Feel free to chat or use /menu to try my tools! 🚀",
+                f"Hey <b>{user_name}</b>! 👋✨\nWelcome to <b>{chat_name}</b>! Use /menu to explore all my tools! 🚀",
                 parse_mode="HTML"
             )
 
@@ -260,11 +311,7 @@ async def start_private(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ]
         await update.message.reply_photo(
             photo=BOT_BANNER,
-            caption=(
-                f"Hello <b>{user_name}</b>! 👋\n\n"
-                f"Welcome to <b>VEXBOT All-Tool & Group Manager</b>!\n"
-                f"To help me know you better, <b>what kind of person are you?</b>"
-            ),
+            caption=f"Hello <b>{user_name}</b>! 👋\n\nWelcome to <b>VEXBOT All-Tool & Group Manager</b>!\n<b>What kind of person are you?</b>",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(keyboard)
         )
@@ -286,90 +333,127 @@ async def role_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton("➕ Add Me To Your Group", url=f"https://t.me/{BOT_USERNAME}?startgroup=true")]
     ]
     if query.message.photo:
-        await query.edit_message_caption(
-            caption=f"{response}\n\nYour profile has been noted! ✅",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(keyboard)
-        )
+        await query.edit_message_caption(caption=f"{response}\n\nYour profile has been noted! ✅", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard))
     else:
-        await query.edit_message_text(
-            text=f"{response}\n\nYour profile has been noted! ✅",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(keyboard)
-        )
+        await query.edit_message_text(text=f"{response}\n\nYour profile has been noted! ✅", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard))
 
 
 # ==========================================
-# 📋 2. MENU SYSTEM (CATEGORIES)
+# 📋 2. MENU SYSTEM (ALL CATEGORIES)
 # ==========================================
 MENU_TEXT = {
-    "menu_home": (
-        "🛠 <b>VEXBOT ALL-TOOL MENU</b>\n\n"
-        "Select a category below to view commands:"
+    "menu_home": "🛠 <b>VEXBOT ALL-TOOL MENU</b>\n\nSelect a category below:",
+    "menu_ai": (
+        "🤖 <b>AI TOOLS</b>\n\n"
+        "• <code>/grok &lt;prompt&gt;</code> - Grok AI\n"
+        "• <code>/blackbox &lt;prompt&gt;</code> - Blackbox AI\n"
+        "• <code>/deepchat &lt;prompt&gt;</code> - Deep Chat AI\n"
+        "• <code>/mistral &lt;prompt&gt;</code> - Mistral AI\n"
+        "• <code>/llama &lt;prompt&gt;</code> - Llama AI\n"
+        "• <code>/chatai &lt;model&gt; &lt;prompt&gt;</code> - ChatAI (e.g. gpt)\n"
+        "• <code>/imgai &lt;prompt&gt;</code> - Prompt to Image\n"
+        "• <code>/letter &lt;prompt&gt;</code> - Letter Generator\n"
+        "• <code>/aidetect &lt;image_url&gt;</code> - DeepAI Image Detect\n"
+        "• <code>/aivoice &lt;text&gt;</code> - Sinhala AI Voice\n"
+        "• <code>/logogen &lt;text&gt;|&lt;keywords&gt;|&lt;prompt&gt;</code> - Logo Gen"
+    ),
+    "menu_stalk": (
+        "🕵️ <b>STALKER TOOLS</b>\n\n"
+        "• <code>/ytstalk &lt;username&gt;</code> - YouTube Stalk\n"
+        "• <code>/threads &lt;username&gt;</code> - Threads Stalk\n"
+        "• <code>/ttstalk &lt;username&gt;</code> - TikTok Stalk\n"
+        "• <code>/ghstalk &lt;username&gt;</code> - GitHub Stalk\n"
+        "• <code>/roblox &lt;username&gt;</code> - Roblox Stalk\n"
+        "• <code>/ffstalk &lt;id&gt;</code> - Free Fire Stalk\n"
+        "• <code>/tgstalk &lt;username&gt;</code> - Telegram Stalk\n"
+        "• <code>/wagroup &lt;url&gt;</code> - WhatsApp Group Info\n"
+        "• <code>/wacontact &lt;url&gt;</code> - WhatsApp Contact\n"
+        "• <code>/wachannel &lt;url&gt;</code> - WhatsApp Channel"
+    ),
+    "menu_anime": (
+        "🎌 <b>ANIME & CARTOON</b>\n\n"
+        "• <code>/animesl &lt;query&gt;</code> - Search AnimeSL\n"
+        "• <code>/animeslhome</code> - AnimeSL Home\n"
+        "• <code>/anime1home</code> - Anime1 Home\n"
+        "• <code>/anime1cat [page]</code> - Anime1 Catalog\n"
+        "• <code>/subcat &lt;query&gt;</code> - SubtitleCat Search\n"
+        "• <code>/subcatdl &lt;url&gt;</code> - SubtitleCat Details\n"
+        "• <code>/cartoon &lt;query&gt;</code> - SinhalaCartoons Search\n"
+        "• <code>/cartoondl &lt;url&gt;</code> - SinhalaCartoons DL\n"
+        "• <code>/cartooncat [slug] [page]</code> - Cartoon Category"
+    ),
+    "menu_papers": (
+        "📝 <b>PAST PAPERS</b>\n\n"
+        "• <code>/pplk &lt;query&gt;</code> - PastPapers.lk Search\n"
+        "• <code>/pplkdl &lt;url&gt;</code> - PastPapers.lk Details\n"
+        "• <code>/pp &lt;query&gt;</code> - PastPapers.wiki Search\n"
+        "• <code>/ppdl &lt;url&gt;</code> - PastPapers.wiki DL\n"
+        "• <code>/migii &lt;query&gt;</code> - Migii Search\n"
+        "• <code>/migiistream &lt;url&gt;</code> - Migii Stream"
+    ),
+    "menu_study": (
+        "🎓 <b>STUDY TOOLS</b>\n\n"
+        "• <code>/maths &lt;prompt&gt;</code> - Maths AI Ask\n"
+        "• <code>/solve &lt;expr&gt;</code> - Maths Solve\n"
+        "• <code>/history &lt;prompt&gt;</code> - History AI Ask\n"
+        "• <code>/today</code> - This Day in History\n"
+        "• <code>/synonym &lt;word&gt;</code> - English Synonyms"
+    ),
+    "menu_finance": (
+        "💰 <b>FINANCE & ECONOMY</b>\n\n"
+        "• <code>/quote &lt;symbol&gt;</code> - Stock Quote (e.g. AAPL:NASDAQ)\n"
+        "• <code>/currency &lt;base&gt; &lt;quote&gt;</code> - Currency Rate\n"
+        "• <code>/forex</code> - Forex Rates\n"
+        "• <code>/economy</code> - Economy Overview"
+    ),
+    "menu_img": (
+        "🖼 <b>IMAGE TOOLS</b>\n\n"
+        "• <code>/imgextract &lt;url&gt;</code> - Extract Images from URL\n"
+        "• <code>/ytthumb &lt;yt_url&gt;</code> - YouTube Thumbnail\n"
+        "• <code>/imgproc &lt;op&gt; &lt;url&gt;</code> - Process Image (e.g. grayscale)"
     ),
     "menu_upload": (
         "☁️ <b>UPLOAD TOOLS</b>\n\n"
-        "• <code>/imgbb &lt;url&gt;</code> - Upload URL to ImgBB\n"
-        "• <code>/0x0 &lt;url&gt;</code> - Upload URL to 0x0.st\n"
-        "• <code>/catbox &lt;url&gt;</code> - Upload URL (or reply to a photo/file) to Catbox\n"
-        "• <code>/fileio &lt;url&gt;</code> - Upload URL to File.io"
+        "• <code>/imgbb &lt;url&gt;</code> - ImgBB Upload\n"
+        "• <code>/0x0 &lt;url&gt;</code> - 0x0.st Upload\n"
+        "• <code>/catbox &lt;url&gt;</code> - Catbox Upload\n"
+        "• <code>/fileio &lt;url&gt;</code> - File.io Upload"
     ),
     "menu_dl": (
         "📥 <b>DOWNLOAD TOOLS</b>\n\n"
-        "• <code>/ig &lt;instagram_url&gt;</code> - Download Instagram Reel/Post\n"
-        "• <code>/ttimg &lt;tiktok_url&gt;</code> - Download TikTok Images\n"
-        "• <code>/gdrive &lt;gdrive_url&gt;</code> - Download Google Drive File"
-    ),
-    "menu_ai": (
-        "🤖 <b>AI TOOLS</b>\n\n"
-        "• <code>/grok &lt;prompt&gt;</code> - Chat with Grok AI\n"
-        "• <code>/blackbox &lt;prompt&gt;</code> - Ask Blackbox AI\n"
-        "• <code>/deepchat &lt;prompt&gt;</code> - Chat with Deep Chat AI\n"
-        "• <code>/aidetect &lt;image_url&gt;</code> - DeepAI Image Detect\n"
-        "• <code>/aivoice &lt;text&gt;</code> - Sinhala AI Voice (TTS)\n"
-        "• <code>/logogen &lt;text&gt; | &lt;keywords&gt; | &lt;prompt&gt;</code> - AI Logo Generator"
+        "• <code>/ig &lt;url&gt;</code> - Instagram DL\n"
+        "• <code>/ttimg &lt;url&gt;</code> - TikTok Image DL\n"
+        "• <code>/gdrive &lt;url&gt;</code> - Google Drive DL"
     ),
     "menu_search": (
-        "🔍 <b>SEARCH TOOLS</b>\n\n"
-        "• <code>/bilibili &lt;query&gt;</code> - Search Bilibili Videos\n"
-        "• <code>/bilishort &lt;query&gt;</code> - Search Bilibili Shorts"
-    ),
-    "menu_movie": (
-        "🎬 <b>MOVIE & SUBTITLE TOOLS</b>\n\n"
-        "• <code>/baiscope &lt;url&gt;</code> - Baiscope Subtitle DL\n"
-        "• <code>/sinhalasub [maxPages]</code> - SinhalaSub TV Shows\n"
-        "• <code>/hoopla &lt;query&gt;</code> - Search HooplaDigital Movies"
+        "🔍 <b>SEARCH & MOVIE</b>\n\n"
+        "• <code>/bilibili &lt;q&gt;</code> - Bilibili Search\n"
+        "• <code>/bilishort &lt;q&gt;</code> - Bilibili Shorts\n"
+        "• <code>/baiscope &lt;url&gt;</code> - Baiscope DL\n"
+        "• <code>/sinhalasub [pages]</code> - SinhalaSub TV\n"
+        "• <code>/hoopla &lt;q&gt;</code> - HooplaDigital"
     ),
     "menu_news": (
-        "📰 <b>NEWS TOOLS</b>\n\n"
-        "• <code>/deranacat [slug]</code> - Ada Derana Category (default: hot-news)\n"
-        "• <code>/derana &lt;id&gt;</code> - Ada Derana Article by ID\n"
-        "• <code>/divaina</code> - Latest Divaina News"
-    ),
-    "menu_other": (
-        "⚙️ <b>OTHER TOOLS</b>\n\n"
-        "• <code>/livescore [status]</code> - Goal.com Live Scores (default: all)\n"
-        "• <code>/goal &lt;url&gt;</code> - Goal.com Match Details\n"
-        "• <code>/ffcalc &lt;amount&gt;</code> - Free Fire Calculator\n"
-        "• <code>/yttags &lt;query&gt;</code> - YouTube Tags Generator\n"
-        "• <code>/tgreport &lt;target&gt; &lt;reason&gt;</code> - Telegram Report Info"
-    ),
-    "menu_book": (
-        "📚 <b>BOOK & WISHES TOOLS</b>\n\n"
-        "• <code>/novels [limit]</code> - Sinhala Novels (default: 5)\n"
-        "• <code>/wishdetails &lt;url&gt;</code> - Sinhala Wishes Details\n"
-        "• <code>/books [limit]</code> - Sinhala Books (default: 5)"
+        "📰 <b>NEWS & BOOKS</b>\n\n"
+        "• <code>/deranacat [slug]</code> - Ada Derana Category\n"
+        "• <code>/derana &lt;id&gt;</code> - Ada Derana Article\n"
+        "• <code>/divaina</code> - Divaina News\n"
+        "• <code>/novels [limit]</code> - Sinhala Novels\n"
+        "• <code>/wishdetails &lt;url&gt;</code> - Wishes Details\n"
+        "• <code>/books [limit]</code> - Sinhala Books"
     ),
     "menu_convert": (
-        "🔄 <b>CONVERT TOOLS</b>\n\n"
+        "🔄 <b>CONVERT & OTHER</b>\n\n"
         "• <code>/ss &lt;url&gt;</code> - Website Screenshot\n"
-        "• <code>/web2zip &lt;url&gt;</code> - Website to ZIP\n"
-        "• <code>/qr &lt;text&gt;</code> - Generate QR Code\n"
-        "• <code>/shorturl &lt;url&gt;</code> - Shorten URL"
-    ),
-    "menu_random": (
-        "🎲 <b>RANDOM TOOLS</b>\n\n"
-        "• <code>/wikprompt</code> - Get Random Wiki Prompt"
+        "• <code>/web2zip &lt;url&gt;</code> - Web to ZIP\n"
+        "• <code>/qr &lt;text&gt;</code> - QR Code\n"
+        "• <code>/shorturl &lt;url&gt;</code> - Short URL\n"
+        "• <code>/livescore [status]</code> - Goal Live Score\n"
+        "• <code>/goal &lt;url&gt;</code> - Match Details\n"
+        "• <code>/ffcalc &lt;amount&gt;</code> - FF Calculator\n"
+        "• <code>/yttags &lt;query&gt;</code> - YT Tags Gen\n"
+        "• <code>/tgreport &lt;target&gt; &lt;reason&gt;</code> - TG Report\n"
+        "• <code>/wikprompt</code> - Random Wiki Prompt"
     )
 }
 
@@ -377,27 +461,24 @@ MENU_TEXT = {
 def get_menu_keyboard(current="menu_home"):
     if current == "menu_home":
         return InlineKeyboardMarkup([
-            [InlineKeyboardButton("☁️ Upload", callback_data="menu_upload"),
-             InlineKeyboardButton("📥 Download", callback_data="menu_dl")],
             [InlineKeyboardButton("🤖 AI Tools", callback_data="menu_ai"),
-             InlineKeyboardButton("🔍 Search", callback_data="menu_search")],
-            [InlineKeyboardButton("🎬 Movies", callback_data="menu_movie"),
-             InlineKeyboardButton("📰 News", callback_data="menu_news")],
-            [InlineKeyboardButton("📚 Books", callback_data="menu_book"),
-             InlineKeyboardButton("🔄 Convert", callback_data="menu_convert")],
-            [InlineKeyboardButton("⚙️ Other", callback_data="menu_other"),
-             InlineKeyboardButton("🎲 Random", callback_data="menu_random")]
+             InlineKeyboardButton("🕵️ Stalker", callback_data="menu_stalk")],
+            [InlineKeyboardButton("🎌 Anime/Cartoon", callback_data="menu_anime"),
+             InlineKeyboardButton("📝 Past Papers", callback_data="menu_papers")],
+            [InlineKeyboardButton("🎓 Study", callback_data="menu_study"),
+             InlineKeyboardButton("💰 Finance", callback_data="menu_finance")],
+            [InlineKeyboardButton("🖼 Image Tools", callback_data="menu_img"),
+             InlineKeyboardButton("☁️ Upload", callback_data="menu_upload")],
+            [InlineKeyboardButton("📥 Download", callback_data="menu_dl"),
+             InlineKeyboardButton("🔍 Search/Movie", callback_data="menu_search")],
+            [InlineKeyboardButton("📰 News/Books", callback_data="menu_news"),
+             InlineKeyboardButton("🔄 Convert/Other", callback_data="menu_convert")]
         ])
     return InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Menu", callback_data="menu_home")]])
 
 
 async def show_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_photo(
-        photo=BOT_BANNER,
-        caption=MENU_TEXT["menu_home"],
-        parse_mode="HTML",
-        reply_markup=get_menu_keyboard("menu_home")
-    )
+    await update.message.reply_photo(photo=BOT_BANNER, caption=MENU_TEXT["menu_home"], parse_mode="HTML", reply_markup=get_menu_keyboard("menu_home"))
 
 
 async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -414,270 +495,151 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ==========================================
 # ☁️ 3. UPLOAD COMMANDS
 # ==========================================
-async def cmd_imgbb(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
-        return await update.message.reply_text("Usage: <code>/imgbb &lt;url&gt;</code>", parse_mode="HTML")
-    await call_api_and_reply(update, "/upload/imgbb/upload", {"url": context.args[0]}, "ImgBB Upload")
-
-
-async def cmd_0x0(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
-        return await update.message.reply_text("Usage: <code>/0x0 &lt;url&gt;</code>", parse_mode="HTML")
-    await call_api_and_reply(update, "/upload/0x0/upload", {"url": context.args[0]}, "0x0 Upload")
-
-
-async def cmd_catbox(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.message.reply_to_message:
-        rep = update.message.reply_to_message
-        tg_file = None
-        filename = "media.jpg"
-        if rep.photo:
-            tg_file = await rep.photo[-1].get_file()
-            filename = "media.jpg"
-        elif rep.document:
-            tg_file = await rep.document.get_file()
-            filename = rep.document.file_name or "file.bin"
+async def cmd_imgbb(u, c): await call_api_and_reply(u, "/upload/imgbb/upload", {"url": c.args[0]}, "ImgBB Upload", mode="media") if c.args else await u.message.reply_text("Usage: /imgbb <url>")
+async def cmd_0x0(u, c): await call_api_and_reply(u, "/upload/0x0/upload", {"url": c.args[0]}, "0x0 Upload", mode="media") if c.args else await u.message.reply_text("Usage: /0x0 <url>")
+async def cmd_fileio(u, c): await call_api_and_reply(u, "/upload/fileio/upload", {"url": c.args[0]}, "File.io Upload", mode="media") if c.args else await u.message.reply_text("Usage: /fileio <url>")
+async def cmd_catbox(u, c):
+    if u.message.reply_to_message:
+        rep = u.message.reply_to_message
+        tg_file = await rep.photo[-1].get_file() if rep.photo else (await rep.document.get_file() if rep.document else None)
         if tg_file:
             buf = io.BytesIO()
             await tg_file.download_to_memory(buf)
             buf.seek(0)
-            return await call_api_and_reply(
-                update, "/upload/catbox/upload", {}, "Catbox Upload",
-                method="POST", files={"file": (filename, buf)}
-            )
-    if not context.args:
-        return await update.message.reply_text("Usage: <code>/catbox &lt;url&gt;</code> or reply to a photo/file.", parse_mode="HTML")
-    await call_api_and_reply(update, "/upload/catbox/upload", {"url": context.args[0]}, "Catbox Upload", method="POST")
-
-
-async def cmd_fileio(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
-        return await update.message.reply_text("Usage: <code>/fileio &lt;url&gt;</code>", parse_mode="HTML")
-    await call_api_and_reply(update, "/upload/fileio/upload", {"url": context.args[0]}, "File.io Upload")
+            fname = rep.document.file_name if rep.document else "media.jpg"
+            return await call_api_and_reply(u, "/upload/catbox/upload", {}, "Catbox Upload", method="POST", files={"file": (fname, buf)}, mode="media")
+    if not c.args:
+        return await u.message.reply_text("Usage: /catbox <url> or reply to a photo/file")
+    await call_api_and_reply(u, "/upload/catbox/upload", {"url": c.args[0]}, "Catbox Upload", method="POST", mode="media")
 
 
 # ==========================================
 # 📥 4. DOWNLOAD COMMANDS
 # ==========================================
-async def cmd_ig(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
-        return await update.message.reply_text("Usage: <code>/ig &lt;instagram_url&gt;</code>", parse_mode="HTML")
-    await call_api_and_reply(update, "/download/instagram/dl", {"url": context.args[0]}, "Instagram Downloader")
-
-
-async def cmd_ttimg(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
-        return await update.message.reply_text("Usage: <code>/ttimg &lt;tiktok_url&gt;</code>", parse_mode="HTML")
-    await call_api_and_reply(update, "/download/tt-img/dl", {"url": context.args[0]}, "TikTok Image Downloader")
-
-
-async def cmd_gdrive(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
-        return await update.message.reply_text("Usage: <code>/gdrive &lt;gdrive_url&gt;</code>", parse_mode="HTML")
-    await call_api_and_reply(update, "/download/gdrive/dl", {"url": context.args[0]}, "Google Drive Downloader")
+async def cmd_ig(u, c): await call_api_and_reply(u, "/download/instagram/dl", {"url": c.args[0]}, "Instagram DL", mode="media") if c.args else await u.message.reply_text("Usage: /ig <url>")
+async def cmd_ttimg(u, c): await call_api_and_reply(u, "/download/tt-img/dl", {"url": c.args[0]}, "TikTok Image DL", mode="media") if c.args else await u.message.reply_text("Usage: /ttimg <url>")
+async def cmd_gdrive(u, c): await call_api_and_reply(u, "/download/gdrive/dl", {"url": c.args[0]}, "Google Drive DL", mode="media") if c.args else await u.message.reply_text("Usage: /gdrive <url>")
 
 
 # ==========================================
 # 🤖 5. AI COMMANDS
 # ==========================================
-async def cmd_grok(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    prompt = " ".join(context.args)
-    if not prompt:
-        return await update.message.reply_text("Usage: <code>/grok &lt;prompt&gt;</code>", parse_mode="HTML")
-    await call_api_and_reply(update, "/ai/grok", {"prompt": prompt}, "Grok AI")
-
-
-async def cmd_blackbox(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    prompt = " ".join(context.args)
-    if not prompt:
-        return await update.message.reply_text("Usage: <code>/blackbox &lt;prompt&gt;</code>", parse_mode="HTML")
-    await call_api_and_reply(update, "/ai/blackbox", {"prompt": prompt}, "Blackbox AI")
-
-
-async def cmd_deepchat(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    prompt = " ".join(context.args)
-    if not prompt:
-        return await update.message.reply_text("Usage: <code>/deepchat &lt;prompt&gt;</code>", parse_mode="HTML")
-    await call_api_and_reply(update, "/ai/deep-chat", {"prompt": prompt}, "Deep Chat AI")
-
-
-async def cmd_aidetect(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
-        return await update.message.reply_text("Usage: <code>/aidetect &lt;image_url&gt;</code>", parse_mode="HTML")
-    await call_api_and_reply(update, "/ai/deepai/detect", {"url": context.args[0]}, "DeepAI Image Detect")
-
-
-async def cmd_aivoice(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = " ".join(context.args)
-    if not text:
-        return await update.message.reply_text("Usage: <code>/aivoice &lt;text&gt;</code>", parse_mode="HTML")
-    await call_api_and_reply(
-        update, "/ai/ai-voice",
-        {"text": text, "lang": "si", "voiceId": "F1"},
-        "AI Voice (Sinhala)"
-    )
-
-
-async def cmd_logogen(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    raw = " ".join(context.args)
-    if not raw or "|" not in raw:
-        return await update.message.reply_text(
-            "Usage: <code>/logogen &lt;text&gt; | &lt;keywords&gt; | &lt;prompt&gt;</code>\n"
-            "Example: <code>/logogen VEXBOT | anime | modern dark neon logo</code>",
-            parse_mode="HTML"
-        )
+async def cmd_grok(u, c): await call_api_and_reply(u, "/ai/grok", {"prompt": " ".join(c.args)}, "Grok AI", mode="text") if c.args else await u.message.reply_text("Usage: /grok <prompt>")
+async def cmd_blackbox(u, c): await call_api_and_reply(u, "/ai/blackbox", {"prompt": " ".join(c.args)}, "Blackbox AI", mode="text") if c.args else await u.message.reply_text("Usage: /blackbox <prompt>")
+async def cmd_deepchat(u, c): await call_api_and_reply(u, "/ai/deep-chat", {"prompt": " ".join(c.args)}, "Deep Chat AI", mode="text") if c.args else await u.message.reply_text("Usage: /deepchat <prompt>")
+async def cmd_mistral(u, c): await call_api_and_reply(u, "/ai/mistral", {"prompt": " ".join(c.args)}, "Mistral AI", mode="text") if c.args else await u.message.reply_text("Usage: /mistral <prompt>")
+async def cmd_llama(u, c): await call_api_and_reply(u, "/ai/llama", {"prompt": " ".join(c.args)}, "Llama AI", mode="text") if c.args else await u.message.reply_text("Usage: /llama <prompt>")
+async def cmd_chatai(u, c):
+    if len(c.args) < 2: return await u.message.reply_text("Usage: /chatai <model> <prompt>\nExample: /chatai gpt Hi")
+    await call_api_and_reply(u, "/ai/chatai/ask", {"model": c.args[0], "prompt": " ".join(c.args[1:])}, f"ChatAI ({c.args[0]})", mode="text")
+async def cmd_imgai(u, c): await call_api_and_reply(u, "/ai/prompt-to-imag", {"prompt": " ".join(c.args)}, "AI Image Generator", mode="image") if c.args else await u.message.reply_text("Usage: /imgai <prompt>")
+async def cmd_letter(u, c): await call_api_and_reply(u, "/ai/letter-generator", {"prompt": " ".join(c.args), "type": "leave", "tone": "formal"}, "Letter Generator", mode="text") if c.args else await u.message.reply_text("Usage: /letter <prompt>")
+async def cmd_aidetect(u, c): await call_api_and_reply(u, "/ai/deepai/detect", {"url": c.args[0]}, "DeepAI Detect", mode="info") if c.args else await u.message.reply_text("Usage: /aidetect <image_url>")
+async def cmd_aivoice(u, c): await call_api_and_reply(u, "/ai/ai-voice", {"text": " ".join(c.args), "lang": "si", "voiceId": "F1"}, "AI Voice (Sinhala)", mode="audio") if c.args else await u.message.reply_text("Usage: /aivoice <text>")
+async def cmd_logogen(u, c):
+    raw = " ".join(c.args)
+    if "|" not in raw: return await u.message.reply_text("Usage: /logogen text | keywords | prompt")
     parts = [p.strip() for p in raw.split("|")]
-    logo_text = parts[0]
-    keywords = parts[1] if len(parts) > 1 else "anime"
-    prompt = parts[2] if len(parts) > 2 else logo_text
-    await call_api_and_reply(
-        update, "/ai/logo-gen",
-        {"text": logo_text, "keywords": keywords, "prompt": prompt},
-        "AI Logo Generator"
-    )
+    await call_api_and_reply(u, "/ai/logo-gen", {"text": parts[0], "keywords": parts[1] if len(parts) > 1 else "anime", "prompt": parts[2] if len(parts) > 2 else parts[0]}, "AI Logo Generator", mode="image")
 
 
 # ==========================================
-# 🔍 6. SEARCH COMMANDS
+# 🕵️ 6. STALKER COMMANDS
 # ==========================================
-async def cmd_bilibili(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = " ".join(context.args)
-    if not q:
-        return await update.message.reply_text("Usage: <code>/bilibili &lt;query&gt;</code>", parse_mode="HTML")
-    await call_api_and_reply(update, "/search/bilibili/search", {"q": q}, "Bilibili Search")
-
-
-async def cmd_bilishort(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = " ".join(context.args)
-    if not q:
-        return await update.message.reply_text("Usage: <code>/bilishort &lt;query&gt;</code>", parse_mode="HTML")
-    await call_api_and_reply(update, "/search/bilibili/short", {"q": q}, "Bilibili Shorts")
+async def cmd_ytstalk(u, c): await call_api_and_reply(u, "/stalker/youtube/stalk", {"username": c.args[0]}, "YouTube Stalk", mode="info") if c.args else await u.message.reply_text("Usage: /ytstalk <username>")
+async def cmd_threads(u, c): await call_api_and_reply(u, "/stalker/threads/stalk", {"username": c.args[0]}, "Threads Stalk", mode="info") if c.args else await u.message.reply_text("Usage: /threads <username>")
+async def cmd_ttstalk(u, c): await call_api_and_reply(u, "/stalker/tiktok/stalk", {"username": c.args[0]}, "TikTok Stalk", mode="info") if c.args else await u.message.reply_text("Usage: /ttstalk <username>")
+async def cmd_ghstalk(u, c): await call_api_and_reply(u, "/stalker/github/stalker", {"username": c.args[0]}, "GitHub Stalk", mode="info") if c.args else await u.message.reply_text("Usage: /ghstalk <username>")
+async def cmd_roblox(u, c): await call_api_and_reply(u, "/stalker/roblox-stalk", {"username": c.args[0]}, "Roblox Stalk", mode="info") if c.args else await u.message.reply_text("Usage: /roblox <username>")
+async def cmd_ffstalk(u, c): await call_api_and_reply(u, "/stalker/ff-stalk", {"id": c.args[0]}, "Free Fire Stalk", mode="info") if c.args else await u.message.reply_text("Usage: /ffstalk <id>")
+async def cmd_tgstalk(u, c): await call_api_and_reply(u, "/stalker/telegram/stalk", {"username": c.args[0]}, "Telegram Stalk", mode="info") if c.args else await u.message.reply_text("Usage: /tgstalk <@username>")
+async def cmd_wagroup(u, c): await call_api_and_reply(u, "/stalker/wa/group", {"url": c.args[0]}, "WhatsApp Group Info", mode="info") if c.args else await u.message.reply_text("Usage: /wagroup <url>")
+async def cmd_wacontact(u, c): await call_api_and_reply(u, "/stalker/wa/contact", {"url": c.args[0]}, "WhatsApp Contact", mode="info") if c.args else await u.message.reply_text("Usage: /wacontact <url>")
+async def cmd_wachannel(u, c): await call_api_and_reply(u, "/stalker/wa/channel", {"url": c.args[0]}, "WhatsApp Channel", mode="info") if c.args else await u.message.reply_text("Usage: /wachannel <url>")
 
 
 # ==========================================
-# 🎬 7. MOVIE & SUBTITLE COMMANDS
+# 🎌 7. ANIME & CARTOON COMMANDS
 # ==========================================
-async def cmd_baiscope(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
-        return await update.message.reply_text("Usage: <code>/baiscope &lt;url&gt;</code>", parse_mode="HTML")
-    await call_api_and_reply(update, "/movie/baiscopes/dl", {"url": context.args[0]}, "Baiscope DL")
-
-
-async def cmd_sinhalasub(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    max_pages = context.args[0] if context.args else "10"
-    await call_api_and_reply(update, "/movie/sinhalasub/tvshows", {"maxPages": max_pages}, "SinhalaSub TV Shows")
-
-
-async def cmd_hoopla(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = " ".join(context.args) if context.args else "New"
-    await call_api_and_reply(update, "/movie/search/hoopladigitalmv", {"q": q}, "HooplaDigital Movies")
+async def cmd_animesl(u, c): await call_api_and_reply(u, "/anime/animesl/search", {"q": " ".join(c.args)}, "AnimeSL Search", mode="info") if c.args else await u.message.reply_text("Usage: /animesl <query>")
+async def cmd_animeslhome(u, c): await call_api_and_reply(u, "/anime/animesl/home", {}, "AnimeSL Home", mode="info")
+async def cmd_anime1home(u, c): await call_api_and_reply(u, "/anime/anime1/home", {}, "Anime1 Home", mode="info")
+async def cmd_anime1cat(u, c): await call_api_and_reply(u, "/anime/anime1/catalog", {"page": c.args[0] if c.args else "1", "order": "latest"}, "Anime1 Catalog", mode="info")
+async def cmd_subcat(u, c): await call_api_and_reply(u, "/cartoon/subcat/search", {"q": " ".join(c.args)}, "SubtitleCat Search", mode="info") if c.args else await u.message.reply_text("Usage: /subcat <query>")
+async def cmd_subcatdl(u, c): await call_api_and_reply(u, "/cartoon/subcat/details", {"url": c.args[0]}, "SubtitleCat Details", mode="info") if c.args else await u.message.reply_text("Usage: /subcatdl <url>")
+async def cmd_cartoon(u, c): await call_api_and_reply(u, "/cartoon/sinhalacartoons/search", {"q": " ".join(c.args)}, "SinhalaCartoons Search", mode="info") if c.args else await u.message.reply_text("Usage: /cartoon <query>")
+async def cmd_cartoondl(u, c): await call_api_and_reply(u, "/cartoon/sinhalacartoons/dl", {"url": c.args[0]}, "SinhalaCartoons DL", mode="media") if c.args else await u.message.reply_text("Usage: /cartoondl <url>")
+async def cmd_cartooncat(u, c): await call_api_and_reply(u, "/cartoon/sinhalacartoons/category", {"slug": c.args[0] if c.args else "cartoon-movies", "page": c.args[1] if len(c.args) > 1 else "1"}, "Cartoon Category", mode="info")
 
 
 # ==========================================
-# 📰 8. NEWS COMMANDS
+# 📝 8. PAST PAPERS COMMANDS
 # ==========================================
-async def cmd_deranacat(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    slug = context.args[0] if context.args else "hot-news"
-    await call_api_and_reply(update, "/news/adaderana/category", {"slug": slug}, f"Ada Derana ({slug})")
-
-
-async def cmd_derana(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
-        return await update.message.reply_text("Usage: <code>/derana &lt;article_id&gt;</code>", parse_mode="HTML")
-    await call_api_and_reply(update, "/news/adaderana/article", {"id": context.args[0]}, "Ada Derana Article")
-
-
-async def cmd_divaina(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await call_api_and_reply(update, "/news/divaina", {}, "Divaina News")
+async def cmd_pplk(u, c): await call_api_and_reply(u, "/pastpapers/pastpapers-lk/search", {"q": " ".join(c.args)}, "PastPapers.lk Search", mode="info") if c.args else await u.message.reply_text("Usage: /pplk <query>")
+async def cmd_pplkdl(u, c): await call_api_and_reply(u, "/pastpapers/pastpapers-lk/details", {"url": c.args[0]}, "PastPapers.lk Details", mode="info") if c.args else await u.message.reply_text("Usage: /pplkdl <url>")
+async def cmd_pp(u, c): await call_api_and_reply(u, "/pastpapers/pastpapers/search", {"q": " ".join(c.args)}, "PastPapers Search", mode="info") if c.args else await u.message.reply_text("Usage: /pp <query>")
+async def cmd_ppdl(u, c): await call_api_and_reply(u, "/pastpapers/pastpapers/dl", {"url": c.args[0]}, "PastPapers DL", mode="media") if c.args else await u.message.reply_text("Usage: /ppdl <url>")
+async def cmd_migii(u, c): await call_api_and_reply(u, "/pastpapers/migii/search", {"q": " ".join(c.args)}, "Migii Search", mode="info") if c.args else await u.message.reply_text("Usage: /migii <query>")
+async def cmd_migiistream(u, c): await call_api_and_reply(u, "/pastpapers/migii/stream", {"url": c.args[0]}, "Migii Stream", mode="audio") if c.args else await u.message.reply_text("Usage: /migiistream <url>")
 
 
 # ==========================================
-# ⚙️ 9. OTHER TOOLS
+# 🎓 9. STUDY TOOLS
 # ==========================================
-async def cmd_livescore(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    status = context.args[0] if context.args else "all"
-    await call_api_and_reply(update, "/other/goal/livescore", {"status": status}, "Goal Live Score")
-
-
-async def cmd_goal(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
-        return await update.message.reply_text("Usage: <code>/goal &lt;url&gt;</code>", parse_mode="HTML")
-    await call_api_and_reply(update, "/other/goal/details", {"url": context.args[0]}, "Goal Match Details")
-
-
-async def cmd_ffcalc(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
-        return await update.message.reply_text("Usage: <code>/ffcalc &lt;amount&gt;</code>", parse_mode="HTML")
-    await call_api_and_reply(update, "/other/calculator-free-fire", {"q": context.args[0]}, "Free Fire Calculator")
-
-
-async def cmd_yttags(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = " ".join(context.args)
-    if not q:
-        return await update.message.reply_text("Usage: <code>/yttags &lt;query&gt;</code>", parse_mode="HTML")
-    await call_api_and_reply(update, "/other/yt-tags-generater", {"q": q}, "YouTube Tags Generator")
-
-
-async def cmd_tgreport(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if len(context.args) < 2:
-        return await update.message.reply_text("Usage: <code>/tgreport &lt;target&gt; &lt;reason&gt;</code>", parse_mode="HTML")
-    target = context.args[0]
-    reason = " ".join(context.args[1:])
-    await call_api_and_reply(update, "/other/telegram/report", {"target": target, "reason": reason}, "Telegram Report")
+async def cmd_maths(u, c): await call_api_and_reply(u, "/study/maths/ask", {"prompt": " ".join(c.args)}, "Maths AI", mode="text") if c.args else await u.message.reply_text("Usage: /maths <prompt>")
+async def cmd_solve(u, c): await call_api_and_reply(u, "/study/maths/solve", {"expr": " ".join(c.args)}, "Maths Solve", mode="text") if c.args else await u.message.reply_text("Usage: /solve <expression>")
+async def cmd_history(u, c): await call_api_and_reply(u, "/study/history/ask", {"prompt": " ".join(c.args)}, "History AI", mode="text") if c.args else await u.message.reply_text("Usage: /history <prompt>")
+async def cmd_today(u, c): await call_api_and_reply(u, "/study/history/today", {}, "This Day in History", mode="info")
+async def cmd_synonym(u, c): await call_api_and_reply(u, "/study/english/synonyms", {"word": c.args[0]}, "English Synonyms", mode="info") if c.args else await u.message.reply_text("Usage: /synonym <word>")
 
 
 # ==========================================
-# 📚 10. BOOK & WISHES COMMANDS
+# 💰 10. FINANCE & ECONOMY
 # ==========================================
-async def cmd_novels(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    limit = context.args[0] if context.args else "5"
-    await call_api_and_reply(update, "/book/wishes/novel", {"limit": limit}, "Sinhala Novels")
-
-
-async def cmd_wishdetails(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
-        return await update.message.reply_text("Usage: <code>/wishdetails &lt;url&gt;</code>", parse_mode="HTML")
-    await call_api_and_reply(update, "/book/wishes/details", {"url": context.args[0]}, "Wishes Details")
-
-
-async def cmd_books(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    limit = context.args[0] if context.args else "5"
-    await call_api_and_reply(update, "/book/wishes/book", {"limit": limit}, "Sinhala Books")
+async def cmd_quote(u, c): await call_api_and_reply(u, "/finance/finance/quote", {"symbol": c.args[0]}, "Stock Quote", mode="info") if c.args else await u.message.reply_text("Usage: /quote AAPL:NASDAQ")
+async def cmd_currency(u, c):
+    if len(c.args) < 2: return await u.message.reply_text("Usage: /currency USD LKR")
+    await call_api_and_reply(u, "/finance/finance/currency", {"base": c.args[0], "quote": c.args[1]}, "Currency Rate", mode="info")
+async def cmd_forex(u, c): await call_api_and_reply(u, "/economy/economy/forex", {}, "Forex Rates", mode="info")
+async def cmd_economy(u, c): await call_api_and_reply(u, "/economy/economy/overview", {}, "Economy Overview", mode="info")
 
 
 # ==========================================
-# 🔄 11. CONVERT COMMANDS
+# 🖼 11. IMAGE TOOLS
 # ==========================================
-async def cmd_ss(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
-        return await update.message.reply_text("Usage: <code>/ss &lt;url&gt;</code>", parse_mode="HTML")
-    await call_api_and_reply(update, "/convert/website-screenshot", {"url": context.args[0]}, "Website Screenshot")
-
-
-async def cmd_web2zip(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
-        return await update.message.reply_text("Usage: <code>/web2zip &lt;url&gt;</code>", parse_mode="HTML")
-    await call_api_and_reply(update, "/convert/web2zip/dl", {"url": context.args[0]}, "Web to ZIP")
-
-
-async def cmd_qr(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    data = " ".join(context.args)
-    if not data:
-        return await update.message.reply_text("Usage: <code>/qr &lt;text&gt;</code>", parse_mode="HTML")
-    await call_api_and_reply(update, "/convert/qr/dl", {"data": data, "size": "300"}, "QR Code")
-
-
-async def cmd_shorturl(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
-        return await update.message.reply_text("Usage: <code>/shorturl &lt;url&gt;</code>", parse_mode="HTML")
-    await call_api_and_reply(update, "/convert/shorturl/dl", {"url": context.args[0]}, "Short URL")
+async def cmd_imgextract(u, c): await call_api_and_reply(u, "/img_tool/imagetools/extract", {"url": c.args[0]}, "Extract Images", mode="info") if c.args else await u.message.reply_text("Usage: /imgextract <url>")
+async def cmd_ytthumb(u, c): await call_api_and_reply(u, "/img_tool/imagetools/yt-thumb", {"url": c.args[0]}, "YouTube Thumbnail", mode="image") if c.args else await u.message.reply_text("Usage: /ytthumb <youtube_url>")
+async def cmd_imgproc(u, c):
+    if len(c.args) < 2: return await u.message.reply_text("Usage: /imgproc grayscale <image_url>")
+    await call_api_and_reply(u, "/img_tool/imagetools/process", {"op": c.args[0], "url": c.args[1]}, "Image Process", mode="image")
 
 
 # ==========================================
-# 🎲 12. RANDOM COMMANDS
+# 🔍 12. SEARCH / MOVIE / NEWS / BOOKS / CONVERT / OTHER
 # ==========================================
-async def cmd_wikprompt(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await call_api_and_reply(update, "/random/wikprompt/random", {}, "Random Wiki Prompt")
+async def cmd_bilibili(u, c): await call_api_and_reply(u, "/search/bilibili/search", {"q": " ".join(c.args)}, "Bilibili Search", mode="info") if c.args else await u.message.reply_text("Usage: /bilibili <query>")
+async def cmd_bilishort(u, c): await call_api_and_reply(u, "/search/bilibili/short", {"q": " ".join(c.args)}, "Bilibili Shorts", mode="info") if c.args else await u.message.reply_text("Usage: /bilishort <query>")
+async def cmd_baiscope(u, c): await call_api_and_reply(u, "/movie/baiscopes/dl", {"url": c.args[0]}, "Baiscope DL", mode="media") if c.args else await u.message.reply_text("Usage: /baiscope <url>")
+async def cmd_sinhalasub(u, c): await call_api_and_reply(u, "/movie/sinhalasub/tvshows", {"maxPages": c.args[0] if c.args else "10"}, "SinhalaSub TV Shows", mode="info")
+async def cmd_hoopla(u, c): await call_api_and_reply(u, "/movie/search/hoopladigitalmv", {"q": " ".join(c.args) if c.args else "New"}, "HooplaDigital", mode="info")
+async def cmd_deranacat(u, c): await call_api_and_reply(u, "/news/adaderana/category", {"slug": c.args[0] if c.args else "hot-news"}, "Ada Derana News", mode="info")
+async def cmd_derana(u, c): await call_api_and_reply(u, "/news/adaderana/article", {"id": c.args[0]}, "Ada Derana Article", mode="info") if c.args else await u.message.reply_text("Usage: /derana <id>")
+async def cmd_divaina(u, c): await call_api_and_reply(u, "/news/divaina", {}, "Divaina News", mode="info")
+async def cmd_novels(u, c): await call_api_and_reply(u, "/book/wishes/novel", {"limit": c.args[0] if c.args else "5"}, "Sinhala Novels", mode="info")
+async def cmd_wishdetails(u, c): await call_api_and_reply(u, "/book/wishes/details", {"url": c.args[0]}, "Wishes Details", mode="info") if c.args else await u.message.reply_text("Usage: /wishdetails <url>")
+async def cmd_books(u, c): await call_api_and_reply(u, "/book/wishes/book", {"limit": c.args[0] if c.args else "5"}, "Sinhala Books", mode="info")
+async def cmd_ss(u, c): await call_api_and_reply(u, "/convert/website-screenshot", {"url": c.args[0]}, "Website Screenshot", mode="image") if c.args else await u.message.reply_text("Usage: /ss <url>")
+async def cmd_web2zip(u, c): await call_api_and_reply(u, "/convert/web2zip/dl", {"url": c.args[0]}, "Web to ZIP", mode="media") if c.args else await u.message.reply_text("Usage: /web2zip <url>")
+async def cmd_qr(u, c): await call_api_and_reply(u, "/convert/qr/dl", {"data": " ".join(c.args), "size": "300"}, "QR Code", mode="image") if c.args else await u.message.reply_text("Usage: /qr <text>")
+async def cmd_shorturl(u, c): await call_api_and_reply(u, "/convert/shorturl/dl", {"url": c.args[0]}, "Short URL", mode="media") if c.args else await u.message.reply_text("Usage: /shorturl <url>")
+async def cmd_livescore(u, c): await call_api_and_reply(u, "/other/goal/livescore", {"status": c.args[0] if c.args else "all"}, "Goal Live Score", mode="info")
+async def cmd_goal(u, c): await call_api_and_reply(u, "/other/goal/details", {"url": c.args[0]}, "Goal Match Details", mode="info") if c.args else await u.message.reply_text("Usage: /goal <url>")
+async def cmd_ffcalc(u, c): await call_api_and_reply(u, "/other/calculator-free-fire", {"q": c.args[0]}, "Free Fire Calculator", mode="info") if c.args else await u.message.reply_text("Usage: /ffcalc <amount>")
+async def cmd_yttags(u, c): await call_api_and_reply(u, "/other/yt-tags-generater", {"q": " ".join(c.args)}, "YouTube Tags", mode="info") if c.args else await u.message.reply_text("Usage: /yttags <query>")
+async def cmd_tgreport(u, c):
+    if len(c.args) < 2: return await u.message.reply_text("Usage: /tgreport <target> <reason>")
+    await call_api_and_reply(u, "/other/telegram/report", {"target": c.args[0], "reason": " ".join(c.args[1:])}, "Telegram Report", mode="info")
+async def cmd_wikprompt(u, c): await call_api_and_reply(u, "/random/wikprompt/random", {}, "Random Wiki Prompt", mode="info")
 
 
 # ==========================================
@@ -694,59 +656,48 @@ if __name__ == "__main__":
     app.add_handler(CallbackQueryHandler(role_callback, pattern="^role_"))
     app.add_handler(CallbackQueryHandler(menu_callback, pattern="^menu_"))
 
-    # Upload
-    app.add_handler(CommandHandler("imgbb", cmd_imgbb))
-    app.add_handler(CommandHandler("0x0", cmd_0x0))
-    app.add_handler(CommandHandler("catbox", cmd_catbox))
-    app.add_handler(CommandHandler("fileio", cmd_fileio))
-
-    # Download
-    app.add_handler(CommandHandler("ig", cmd_ig))
-    app.add_handler(CommandHandler("ttimg", cmd_ttimg))
-    app.add_handler(CommandHandler("gdrive", cmd_gdrive))
-
-    # AI
-    app.add_handler(CommandHandler("grok", cmd_grok))
-    app.add_handler(CommandHandler("blackbox", cmd_blackbox))
-    app.add_handler(CommandHandler("deepchat", cmd_deepchat))
-    app.add_handler(CommandHandler("aidetect", cmd_aidetect))
-    app.add_handler(CommandHandler("aivoice", cmd_aivoice))
-    app.add_handler(CommandHandler("logogen", cmd_logogen))
-
-    # Search
-    app.add_handler(CommandHandler("bilibili", cmd_bilibili))
-    app.add_handler(CommandHandler("bilishort", cmd_bilishort))
-
-    # Movie
-    app.add_handler(CommandHandler("baiscope", cmd_baiscope))
-    app.add_handler(CommandHandler("sinhalasub", cmd_sinhalasub))
-    app.add_handler(CommandHandler("hoopla", cmd_hoopla))
-
-    # News
-    app.add_handler(CommandHandler("deranacat", cmd_deranacat))
-    app.add_handler(CommandHandler("derana", cmd_derana))
-    app.add_handler(CommandHandler("divaina", cmd_divaina))
-
-    # Other
-    app.add_handler(CommandHandler("livescore", cmd_livescore))
-    app.add_handler(CommandHandler("goal", cmd_goal))
-    app.add_handler(CommandHandler("ffcalc", cmd_ffcalc))
-    app.add_handler(CommandHandler("yttags", cmd_yttags))
-    app.add_handler(CommandHandler("tgreport", cmd_tgreport))
-
-    # Book & Wishes
-    app.add_handler(CommandHandler("novels", cmd_novels))
-    app.add_handler(CommandHandler("wishdetails", cmd_wishdetails))
-    app.add_handler(CommandHandler("books", cmd_books))
-
-    # Convert
-    app.add_handler(CommandHandler("ss", cmd_ss))
-    app.add_handler(CommandHandler("web2zip", cmd_web2zip))
-    app.add_handler(CommandHandler("qr", cmd_qr))
-    app.add_handler(CommandHandler("shorturl", cmd_shorturl))
-
-    # Random
-    app.add_handler(CommandHandler("wikprompt", cmd_wikprompt))
+    # All Commands
+    cmds = {
+        # Upload
+        "imgbb": cmd_imgbb, "0x0": cmd_0x0, "catbox": cmd_catbox, "fileio": cmd_fileio,
+        # Download
+        "ig": cmd_ig, "ttimg": cmd_ttimg, "gdrive": cmd_gdrive,
+        # AI
+        "grok": cmd_grok, "blackbox": cmd_blackbox, "deepchat": cmd_deepchat,
+        "mistral": cmd_mistral, "llama": cmd_llama, "chatai": cmd_chatai,
+        "imgai": cmd_imgai, "letter": cmd_letter, "aidetect": cmd_aidetect,
+        "aivoice": cmd_aivoice, "logogen": cmd_logogen,
+        # Stalker
+        "ytstalk": cmd_ytstalk, "threads": cmd_threads, "ttstalk": cmd_ttstalk,
+        "ghstalk": cmd_ghstalk, "roblox": cmd_roblox, "ffstalk": cmd_ffstalk,
+        "tgstalk": cmd_tgstalk, "wagroup": cmd_wagroup, "wacontact": cmd_wacontact,
+        "wachannel": cmd_wachannel,
+        # Anime & Cartoon
+        "animesl": cmd_animesl, "animeslhome": cmd_animeslhome,
+        "anime1home": cmd_anime1home, "anime1cat": cmd_anime1cat,
+        "subcat": cmd_subcat, "subcatdl": cmd_subcatdl,
+        "cartoon": cmd_cartoon, "cartoondl": cmd_cartoondl, "cartooncat": cmd_cartooncat,
+        # Past Papers
+        "pplk": cmd_pplk, "pplkdl": cmd_pplkdl, "pp": cmd_pp, "ppdl": cmd_ppdl,
+        "migii": cmd_migii, "migiistream": cmd_migiistream,
+        # Study
+        "maths": cmd_maths, "solve": cmd_solve, "history": cmd_history,
+        "today": cmd_today, "synonym": cmd_synonym,
+        # Finance & Economy
+        "quote": cmd_quote, "currency": cmd_currency, "forex": cmd_forex, "economy": cmd_economy,
+        # Image Tools
+        "imgextract": cmd_imgextract, "ytthumb": cmd_ytthumb, "imgproc": cmd_imgproc,
+        # Search / Movie / News / Books / Convert / Other
+        "bilibili": cmd_bilibili, "bilishort": cmd_bilishort,
+        "baiscope": cmd_baiscope, "sinhalasub": cmd_sinhalasub, "hoopla": cmd_hoopla,
+        "deranacat": cmd_deranacat, "derana": cmd_derana, "divaina": cmd_divaina,
+        "novels": cmd_novels, "wishdetails": cmd_wishdetails, "books": cmd_books,
+        "ss": cmd_ss, "web2zip": cmd_web2zip, "qr": cmd_qr, "shorturl": cmd_shorturl,
+        "livescore": cmd_livescore, "goal": cmd_goal, "ffcalc": cmd_ffcalc,
+        "yttags": cmd_yttags, "tgreport": cmd_tgreport, "wikprompt": cmd_wikprompt,
+    }
+    for name, fn in cmds.items():
+        app.add_handler(CommandHandler(name, fn))
 
     print("VEXBOT All-Tool Bot is running...")
     app.run_polling()
