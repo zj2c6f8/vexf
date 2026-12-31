@@ -23,7 +23,7 @@ BASE_URL = "https://supunofc.site/api"
 
 
 # ==========================================
-# 🛠️ HELPER FUNCTIONS
+# 🛠️ HELPER FUNCTIONS (SMART PARSER)
 # ==========================================
 def safe_json_format(data, max_len=3500):
     if isinstance(data, (dict, list)):
@@ -44,13 +44,13 @@ async def call_api_and_reply(update: Update, path: str, params: dict = None, tit
 
     try:
         if method == "POST":
-            resp = requests.post(url, params=params, files=files, timeout=40)
+            resp = requests.post(url, params=params, files=files, timeout=45)
         else:
-            resp = requests.get(url, params=params, timeout=40)
+            resp = requests.get(url, params=params, timeout=45)
 
         content_type = resp.headers.get("Content-Type", "")
 
-        # Audio / Voice response (ai-voice etc.)
+        # 1. කෙලින්ම Binary Audio / Image / ZIP ආවොත්
         if "audio/" in content_type:
             bio = io.BytesIO(resp.content)
             bio.name = "ai_voice.mp3"
@@ -58,7 +58,6 @@ async def call_api_and_reply(update: Update, path: str, params: dict = None, tit
             await msg.delete()
             return
 
-        # Image response (QR, Screenshot, Logo Gen etc.)
         if "image/" in content_type:
             bio = io.BytesIO(resp.content)
             bio.name = "result.png"
@@ -66,7 +65,6 @@ async def call_api_and_reply(update: Update, path: str, params: dict = None, tit
             await msg.delete()
             return
 
-        # ZIP / Binary file response (web2zip etc.)
         if "application/zip" in content_type or "octet-stream" in content_type:
             bio = io.BytesIO(resp.content)
             bio.name = "download.zip"
@@ -74,21 +72,102 @@ async def call_api_and_reply(update: Update, path: str, params: dict = None, tit
             await msg.delete()
             return
 
-        # JSON response
+        # 2. JSON Response එක Smart විදියට Extract කිරීම
         try:
             data = resp.json()
-            if isinstance(data, dict) and title in ["Grok AI", "Blackbox AI", "Deep Chat AI"]:
-                for key in ["result", "response", "answer", "data", "message", "text", "output"]:
-                    val = data.get(key)
-                    if isinstance(val, str) and len(val.strip()) > 0:
-                        out = f"🤖 <b>{html.escape(title)}</b>\n\n{html.escape(val)}"
-                        await msg.edit_text(out[:4000], parse_mode="HTML")
-                        return
-            formatted = safe_json_format(data)
-            await msg.edit_text(f"✅ <b>{html.escape(title)}</b>\n{formatted}", parse_mode="HTML")
         except ValueError:
             text = resp.text[:3500]
-            await msg.edit_text(f"✅ <b>{html.escape(title)}</b>\n<pre>{html.escape(text)}</pre>", parse_mode="HTML")
+            await msg.edit_text(f"✅ <b>{html.escape(title)}</b>\n\n{html.escape(text)}", parse_mode="HTML")
+            return
+
+        if isinstance(data, dict):
+            # --- A. AI Voice (audio.stream_url) ---
+            audio_obj = data.get("audio") or (data.get("result", {}).get("audio") if isinstance(data.get("result"), dict) else None)
+            if isinstance(audio_obj, dict) and audio_obj.get("stream_url"):
+                stream_url = audio_obj["stream_url"]
+                try:
+                    a_resp = requests.get(stream_url, timeout=30)
+                    bio = io.BytesIO(a_resp.content)
+                    bio.name = "ai_voice.mp3"
+                    await update.message.reply_audio(audio=bio, title=title, caption=f"🔊 <b>{html.escape(title)}</b>", parse_mode="HTML")
+                    await msg.delete()
+                    return
+                except Exception:
+                    await msg.edit_text(f"🔊 <b>{html.escape(title)}</b>\n\n🔗 <a href='{html.escape(stream_url)}'>Listen Audio</a>", parse_mode="HTML")
+                    return
+
+            # --- B. AI Chat (result.text / result / response / answer) ---
+            if title in ["Grok AI", "Blackbox AI", "Deep Chat AI"]:
+                ai_text = None
+                res = data.get("result")
+                if isinstance(res, dict):
+                    ai_text = res.get("text") or res.get("response") or res.get("answer") or res.get("message") or res.get("content")
+                elif isinstance(res, str):
+                    ai_text = res
+                if not ai_text:
+                    for key in ["response", "answer", "text", "message", "output", "data"]:
+                        if isinstance(data.get(key), str):
+                            ai_text = data.get(key)
+                            break
+                if ai_text:
+                    await msg.edit_text(f"🤖 <b>{html.escape(title)}</b>\n\n{html.escape(ai_text)[:3900]}", parse_mode="HTML")
+                    return
+
+            # --- C. Image / Video / Download URLs ---
+            def find_media_url(obj):
+                if isinstance(obj, str) and obj.startswith("http"):
+                    return obj
+                if isinstance(obj, dict):
+                    for k in ["url", "download_url", "dl_url", "link", "image", "img", "video", "short_url", "shortUrl", "result", "data"]:
+                        if k in obj:
+                            found = find_media_url(obj[k])
+                            if found:
+                                return found
+                if isinstance(obj, list) and obj:
+                    return find_media_url(obj[0])
+                return None
+
+            if any(x in title for x in ["Upload", "Short URL", "Logo", "Screenshot", "QR", "Downloader", "DL"]):
+                media_url = find_media_url(data.get("result") or data.get("data") or data)
+                if media_url:
+                    low = media_url.lower()
+                    if any(ext in low for ext in [".jpg", ".jpeg", ".png", ".webp"]) or "Logo" in title or "Screenshot" in title:
+                        try:
+                            await update.message.reply_photo(photo=media_url, caption=f"✅ <b>{html.escape(title)}</b>\n🔗 {html.escape(media_url)}", parse_mode="HTML")
+                            await msg.delete()
+                            return
+                        except Exception:
+                            pass
+                    if ".mp4" in low or "video" in low:
+                        try:
+                            await update.message.reply_video(video=media_url, caption=f"✅ <b>{html.escape(title)}</b>\n🔗 {html.escape(media_url)}", parse_mode="HTML")
+                            await msg.delete()
+                            return
+                        except Exception:
+                            pass
+                    await msg.edit_text(f"✅ <b>{html.escape(title)}</b>\n\n🔗 {html.escape(media_url)}", parse_mode="HTML")
+                    return
+
+        # --- D. අනිත් සියලුම JSON Responses ලස්සනට format කිරීම ---
+        def format_clean(obj, limit=15):
+            lines = []
+            items = obj.get("result") or obj.get("data") or obj.get("articles") or obj.get("items") or obj
+            if isinstance(items, list):
+                for i, item in enumerate(items[:limit], 1):
+                    if isinstance(item, dict):
+                        t = item.get("title") or item.get("name") or item.get("text") or item.get("headline") or ""
+                        u = item.get("url") or item.get("link") or item.get("download_url") or ""
+                        line = f"<b>{i}.</b> {html.escape(str(t)[:120])}"
+                        if u:
+                            line += f"\n   🔗 {html.escape(str(u))}"
+                        lines.append(line)
+                    else:
+                        lines.append(f"• {html.escape(str(item)[:150])}")
+                return "\n\n".join(lines)
+            return safe_json_format(obj)
+
+        clean_out = format_clean(data)
+        await msg.edit_text(f"✅ <b>{html.escape(title)}</b>\n\n{clean_out[:3900]}", parse_mode="HTML")
 
     except Exception as e:
         await msg.edit_text(f"❌ <b>Error:</b> <code>{html.escape(str(e))}</code>", parse_mode="HTML")
