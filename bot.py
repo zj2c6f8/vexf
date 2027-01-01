@@ -20,6 +20,7 @@ BOT_BANNER = "https://pomf2.lain.la/f/mskztoha.jpg"
 
 SUPUN_API_KEY = "supun_804610930b9bf51b1bac544c42f92fa9"
 BASE_URL = "https://supunofc.site/api"
+CUKI_API_KEY = "cuki-x"
 
 
 # ==========================================
@@ -345,6 +346,7 @@ MENU_TEXT = {
     "menu_home": "🛠 <b>VEXBOT ALL-TOOL MENU</b>\n\nSelect a category below:",
     "menu_ai": (
         "🤖 <b>AI TOOLS</b>\n\n"
+        "• <code>/wormgpt &lt;prompt&gt;</code> - WormGPT AI\n"
         "• <code>/grok &lt;prompt&gt;</code> - Grok AI\n"
         "• <code>/blackbox &lt;prompt&gt;</code> - Blackbox AI\n"
         "• <code>/deepchat &lt;prompt&gt;</code> - Deep Chat AI\n"
@@ -524,6 +526,29 @@ async def cmd_gdrive(u, c): await call_api_and_reply(u, "/download/gdrive/dl", {
 # ==========================================
 # 🤖 5. AI COMMANDS
 # ==========================================
+async def cmd_wormgpt(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    prompt = " ".join(context.args)
+    if not prompt:
+        return await update.message.reply_text(
+            "🐛 <b>WormGPT</b>\n\nUsage: <code>/wormgpt &lt;your question&gt;</code>",
+            parse_mode="HTML"
+        )
+    msg = await update.message.reply_text("🕕 <i>WormGPT is thinking...</i>", parse_mode="HTML")
+    try:
+        resp = requests.get(
+            "https://api.cuki.biz.id/api/ai/wormgpt",
+            params={"apikey": CUKI_API_KEY, "question": prompt},
+            timeout=30
+        )
+        data = resp.json()
+        if not data.get("status") or not data.get("data", {}).get("response"):
+            raise ValueError("API එකෙන් response එකක් ආවේ නැහැ (key එකේ limit ඉවර වෙලා වෙන්න පුළුවන්).")
+        
+        reply_text = data["data"]["response"]
+        await msg.edit_text(f"🐛 <b>WormGPT</b>\n\n{html.escape(reply_text)[:3900]}", parse_mode="HTML")
+    except Exception as e:
+        await msg.edit_text(f"❌ <b>WormGPT Error:</b> <code>{html.escape(str(e))}</code>", parse_mode="HTML")
+
 async def cmd_grok(u, c): await call_api_and_reply(u, "/ai/grok", {"prompt": " ".join(c.args)}, "Grok AI", mode="text") if c.args else await u.message.reply_text("Usage: /grok <prompt>")
 async def cmd_blackbox(u, c): await call_api_and_reply(u, "/ai/blackbox", {"prompt": " ".join(c.args)}, "Blackbox AI", mode="text") if c.args else await u.message.reply_text("Usage: /blackbox <prompt>")
 async def cmd_deepchat(u, c): await call_api_and_reply(u, "/ai/deep-chat", {"prompt": " ".join(c.args)}, "Deep Chat AI", mode="text") if c.args else await u.message.reply_text("Usage: /deepchat <prompt>")
@@ -663,6 +688,7 @@ if __name__ == "__main__":
         # Download
         "ig": cmd_ig, "ttimg": cmd_ttimg, "gdrive": cmd_gdrive,
         # AI
+        "wormgpt": cmd_wormgpt, "worm": cmd_wormgpt,
         "grok": cmd_grok, "blackbox": cmd_blackbox, "deepchat": cmd_deepchat,
         "mistral": cmd_mistral, "llama": cmd_llama, "chatai": cmd_chatai,
         "imgai": cmd_imgai, "letter": cmd_letter, "aidetect": cmd_aidetect,
@@ -701,3 +727,4 @@ if __name__ == "__main__":
 
     print("VEXBOT All-Tool Bot is running...")
     app.run_polling()
+
